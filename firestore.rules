@@ -1,0 +1,173 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isSelf(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // USERS: any signed-in user can read any user (for freelancer browsing);
+    // only the user themself or an admin can write; role is immutable from client.
+    // Phone number uniqueness is enforced in updateContactInfo server action
+    // (not as a rule — Firestore rules can't run cross-document queries).
+    match /users/{uid} {
+      allow read: if isSignedIn();
+
+      // Creation: only self, and role must NOT be 'admin' (admins are server-side only).
+      allow create: if isSelf(uid)
+                    && request.resource.data.uid == uid
+                    && request.resource.data.role in ['freelancer', 'client'];
+
+      // Update: self or admin. Self cannot change their own role.
+      allow update: if (
+                      isSelf(uid)
+                      && request.resource.data.role == resource.data.role
+                      && request.resource.data.uid == resource.data.uid
+                    ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // GIGS: published readable by anyone; drafts by owner/admin; writes only by owning freelancer.
+    match /gigs/{gigId} {
+      allow read: if resource.data.status == 'published'
+                  || (isSignedIn() && resource.data.freelancerId == request.auth.uid)
+                  || isAdmin();
+
+      allow create: if isSignedIn()
+                    && request.resource.data.freelancerId == request.auth.uid;
+
+      allow update: if isSignedIn()
+                    && resource.data.freelancerId == request.auth.uid
+                    && request.resource.data.freelancerId == resource.data.freelancerId;
+
+      allow delete: if isSignedIn()
+                    && resource.data.freelancerId == request.auth.uid;
+    }
+
+    // CONTRACTS: readable by client, freelancer, or admin.
+    match /contracts/{contractId} {
+      function isParticipant() {
+        return isSignedIn() && (
+          resource.data.clientId == request.auth.uid
+          || resource.data.freelancerId == request.auth.uid
+        );
+      }
+
+      allow read: if isParticipant() || isAdmin();
+
+      // Client creates the contract.
+      allow create: if isSignedIn()
+                    && request.resource.data.clientId == request.auth.uid;
+
+      // Both participants can update; clientId and freelancerId are immutable.
+      allow update: if (
+                      isParticipant()
+                      && request.resource.data.clientId == resource.data.clientId
+                      && request.resource.data.freelancerId == resource.data.freelancerId
+                    ) || isAdmin();
+
+      allow delete: if isAdmin();
+
+      // Milestones: same access as parent.
+      match /milestones/{milestoneId} {
+        function parentContract() {
+          return get(/databases/$(database)/documents/contracts/$(contractId)).data;
+        }
+        function isContractParticipant() {
+          return isSignedIn() && (
+            parentContract().clientId == request.auth.uid
+            || parentContract().freelancerId == request.auth.uid
+          );
+        }
+
+        allow read: if isContractParticipant() || isAdmin();
+        allow write: if isContractParticipant() || isAdmin();
+      }
+
+      // Transactions: read by participants/admin; client writes denied (server only).
+      match /transactions/{txId} {
+        function parentContract() {
+          return get(/databases/$(database)/documents/contracts/$(contractId)).data;
+        }
+        function isContractParticipant() {
+          return isSignedIn() && (
+            parentContract().clientId == request.auth.uid
+            || parentContract().freelancerId == request.auth.uid
+          );
+        }
+
+        allow read: if isContractParticipant() || isAdmin();
+        allow write: if false;
+      }
+
+      // Messages: read/write by participants only; senderId must match auth.uid on create.
+      match /messages/{messageId} {
+        function parentContract() {
+          return get(/databases/$(database)/documents/contracts/$(contractId)).data;
+        }
+        function isContractParticipant() {
+          return isSignedIn() && (
+            parentContract().clientId == request.auth.uid
+            || parentContract().freelancerId == request.auth.uid
+          );
+        }
+
+        allow read: if isContractParticipant();
+
+        allow create: if isContractParticipant()
+                      && request.resource.data.senderId == request.auth.uid;
+
+        // Allow marking as read (updating readAt) by the other participant.
+        allow update: if isContractParticipant();
+
+        allow delete: if isAdmin();
+      }
+    }
+
+    // REVIEWS: readable by anyone; writable by authenticated user with matching reviewerId.
+    match /reviews/{reviewId} {
+      allow read: if true;
+
+      allow create: if isSignedIn()
+                    && request.resource.data.reviewerId == request.auth.uid;
+
+      allow update, delete: if isAdmin();
+    }
+
+    // FRAUD ALERTS: admin-only.
+    match /fraudAlerts/{alertId} {
+      allow read, write: if isAdmin();
+    }
+
+    // KYC SUBMISSIONS: owner can read/create; only admins can update.
+    match /kycSubmissions/{submissionId} {
+      allow read: if isAdmin()
+                  || (isSignedIn() && resource.data.userId == request.auth.uid);
+
+      allow create: if isSignedIn()
+                    && request.resource.data.userId == request.auth.uid;
+
+      allow update: if isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ADMIN AUDIT LOG: read-only for admins, writes only from server (admin SDK).
+    match /adminAuditLog/{id} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+  }
+}
